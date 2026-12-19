@@ -169,19 +169,102 @@ func catalogDateIdentityKey(title string) string {
 	return domain.NormalizeCatalogTitle(title)
 }
 
-func (manifest catalogDateBackfill) entryForTarget(target domain.CatalogDateTarget) (catalogDateBackfillEntry, bool, error) {
-	if entry, ok := manifest.entriesByID[target.GameID]; ok {
-		if !catalogDateTargetHasTitle(target, entry.Title) {
-			return catalogDateBackfillEntry{}, false, fmt.Errorf(
-				"catalog date backfill title changed for %q: manifest=%q current=%q",
-				target.GameID,
-				entry.Title,
-				target.Title,
-			)
+func (manifest catalogDateBackfill) resolveTarget(
+	target domain.CatalogDateTarget,
+) (entry catalogDateBackfillEntry, hasEntry bool, keepNull catalogDateIdentity, isKeepNull bool, err error) {
+	// Сначала проверяем все точные ID (канонический и известные алиасы),
+	// и только при отсутствии совпадений переходим к фолбэку по названию.
+	candidates := targetProductCandidates(target)
+	for _, cand := range candidates {
+		if matched, ok := manifest.entriesByID[cand.ProductID]; ok {
+			if !catalogDateCandidateHasTitle(target, cand, matched.Title) {
+				return catalogDateBackfillEntry{}, false, catalogDateIdentity{}, false, fmt.Errorf(
+					"catalog date backfill title changed for %q: manifest=%q current=%q",
+					cand.ProductID,
+					matched.Title,
+					target.Title,
+				)
+			}
+			if hasEntry && entry.GameID != matched.GameID {
+				return catalogDateBackfillEntry{}, false, catalogDateIdentity{}, false, fmt.Errorf(
+					"catalog target %q matches multiple backfill entries %q and %q",
+					target.GameID,
+					entry.GameID,
+					matched.GameID,
+				)
+			}
+			entry = matched
+			hasEntry = true
 		}
-		return entry, true, nil
+		if matchedNull, ok := manifest.nullByID[cand.ProductID]; ok {
+			if !catalogDateCandidateHasTitle(target, cand, matchedNull.Title) {
+				return catalogDateBackfillEntry{}, false, catalogDateIdentity{}, false, fmt.Errorf(
+					"catalog date keep_null title changed for %q: manifest=%q current=%q",
+					cand.ProductID,
+					matchedNull.Title,
+					target.Title,
+				)
+			}
+			if isKeepNull && keepNull.GameID != matchedNull.GameID {
+				return catalogDateBackfillEntry{}, false, catalogDateIdentity{}, false, fmt.Errorf(
+					"catalog target %q matches multiple keep_null entries %q and %q",
+					target.GameID,
+					keepNull.GameID,
+					matchedNull.GameID,
+				)
+			}
+			keepNull = matchedNull
+			isKeepNull = true
+		}
 	}
-	return manifest.entryForTargetTitle(target)
+	if hasEntry && isKeepNull {
+		return catalogDateBackfillEntry{}, false, catalogDateIdentity{}, false, fmt.Errorf(
+			"catalog target %q conflicts between backfill entry %q and keep_null %q",
+			target.GameID,
+			entry.GameID,
+			keepNull.GameID,
+		)
+	}
+	if hasEntry || isKeepNull {
+		return entry, hasEntry, keepNull, isKeepNull, nil
+	}
+
+	entry, hasEntry, err = manifest.entryForTargetTitle(target)
+	if err != nil {
+		return catalogDateBackfillEntry{}, false, catalogDateIdentity{}, false, err
+	}
+	if hasEntry {
+		return entry, true, catalogDateIdentity{}, false, nil
+	}
+	keepNull, isKeepNull = manifest.keepNullForTargetTitle(target)
+	return catalogDateBackfillEntry{}, false, keepNull, isKeepNull, nil
+}
+
+func targetProductCandidates(target domain.CatalogDateTarget) []domain.CatalogProductAlias {
+	seen := make(map[string]int, len(target.Aliases)+1)
+	out := make([]domain.CatalogProductAlias, 0, len(target.Aliases)+1)
+	add := func(productID, historicalTitle string) {
+		productID = strings.TrimSpace(productID)
+		if productID == "" {
+			return
+		}
+		if idx, exists := seen[productID]; exists {
+			if out[idx].HistoricalTitle == "" && historicalTitle != "" {
+				out[idx].HistoricalTitle = historicalTitle
+			}
+			return
+		}
+		seen[productID] = len(out)
+		out = append(out, domain.CatalogProductAlias{
+			ProductID:       productID,
+			HistoricalTitle: strings.TrimSpace(historicalTitle),
+		})
+	}
+	add(target.GameID, "")
+	for _, alias := range target.Aliases {
+		add(alias.ProductID, alias.HistoricalTitle)
+	}
+	return out
 }
 
 func (manifest catalogDateBackfill) entryForTargetTitle(target domain.CatalogDateTarget) (catalogDateBackfillEntry, bool, error) {
@@ -204,24 +287,21 @@ func (manifest catalogDateBackfill) entryForTargetTitle(target domain.CatalogDat
 	return found, found.GameID != "", nil
 }
 
-func (manifest catalogDateBackfill) keepNullForTarget(target domain.CatalogDateTarget) (catalogDateIdentity, bool, error) {
-	if identity, ok := manifest.nullByID[target.GameID]; ok {
-		if !catalogDateTargetHasTitle(target, identity.Title) {
-			return catalogDateIdentity{}, false, fmt.Errorf(
-				"catalog date keep_null title changed for %q: manifest=%q current=%q",
-				target.GameID,
-				identity.Title,
-				target.Title,
-			)
-		}
-		return identity, true, nil
-	}
+func (manifest catalogDateBackfill) keepNullForTargetTitle(target domain.CatalogDateTarget) (catalogDateIdentity, bool) {
 	for _, title := range []string{target.Title, target.TitleEn} {
 		if identity, ok := manifest.nullByName[catalogDateIdentityKey(title)]; ok {
-			return identity, true, nil
+			return identity, true
 		}
 	}
-	return catalogDateIdentity{}, false, nil
+	return catalogDateIdentity{}, false
+}
+
+func catalogDateCandidateHasTitle(target domain.CatalogDateTarget, cand domain.CatalogProductAlias, expected string) bool {
+	if catalogDateTargetHasTitle(target, expected) {
+		return true
+	}
+	want := catalogDateIdentityKey(expected)
+	return want != "" && cand.HistoricalTitle != "" && catalogDateIdentityKey(cand.HistoricalTitle) == want
 }
 
 func catalogDateTargetHasTitle(target domain.CatalogDateTarget, expected string) bool {
@@ -247,7 +327,7 @@ func matchCatalogDateBackfillTargets(
 			result.AnnouncementTargets = append(result.AnnouncementTargets, target)
 			continue
 		}
-		entry, found, err := manifest.entryForTarget(target)
+		entry, found, identity, keepNull, err := manifest.resolveTarget(target)
 		if err != nil {
 			return catalogDateBackfillMatchResult{}, err
 		}
@@ -267,10 +347,6 @@ func matchCatalogDateBackfillTargets(
 				SourceURL:    entry.SourceURL,
 			})
 			continue
-		}
-		identity, keepNull, err := manifest.keepNullForTarget(target)
-		if err != nil {
-			return catalogDateBackfillMatchResult{}, err
 		}
 		if keepNull {
 			if oldTargetID, exists := matchedNullEntries[identity.GameID]; exists && oldTargetID != target.GameID {

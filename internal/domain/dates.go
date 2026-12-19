@@ -43,6 +43,13 @@ type CatalogDateCandidate struct {
 	SourceURL string
 }
 
+// CatalogProductAlias хранит привязку product_id к канонической карточке игры
+// и опциональное историческое название (для подтверждённых переименований).
+type CatalogProductAlias struct {
+	ProductID       string
+	HistoricalTitle string
+}
+
 // CatalogDateTarget — текущий открытый период присутствия, дату которого можно
 // уточнить по официальному или вручную проверенному источнику.
 type CatalogDateTarget struct {
@@ -50,6 +57,7 @@ type CatalogDateTarget struct {
 	GameID            string
 	Title             string
 	TitleEn           string
+	Aliases           []CatalogProductAlias
 	FirstSeenAt       time.Time
 	AddedOn           *time.Time
 	AddedOnSource     string

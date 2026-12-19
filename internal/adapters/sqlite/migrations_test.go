@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 )
 
 func TestMigrateRecordsVersionAndIsIdempotent(t *testing.T) {
@@ -20,8 +22,8 @@ func TestMigrateRecordsVersionAndIsIdempotent(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load migrations: %v", err)
 	}
-	if len(migrations) != 2 {
-		t.Fatalf("migrations=%d, ожидали 2", len(migrations))
+	if len(migrations) != 3 {
+		t.Fatalf("migrations=%d, ожидали 3", len(migrations))
 	}
 	want := migrations[len(migrations)-1]
 
@@ -109,8 +111,8 @@ INSERT INTO games (id, title, metacritic_score) VALUES ('legacy', 'Legacy Game',
 	if err := db.QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil {
 		t.Fatalf("read version: %v", err)
 	}
-	if version != 2 {
-		t.Fatalf("version=%d, ожидали 2", version)
+	if version != 3 {
+		t.Fatalf("version=%d, ожидали 3", version)
 	}
 }
 
@@ -157,10 +159,10 @@ INSERT INTO games (id, title, active) VALUES ('preserved', 'Preserved Game', 1)`
 	if err := db.QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&latestVersion); err != nil {
 		t.Fatalf("read latest migration: %v", err)
 	}
-	if latestVersion != 2 {
-		t.Fatalf("latest migration=%d, ожидали 2", latestVersion)
+	if latestVersion != 3 {
+		t.Fatalf("latest migration=%d, ожидали 3", latestVersion)
 	}
-	for _, table := range []string{"users", "user_sessions", "user_favorites"} {
+	for _, table := range []string{"users", "user_sessions", "user_favorites", "game_product_aliases"} {
 		var exists bool
 		if err := db.QueryRowContext(ctx, `
 SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?)`, table).Scan(&exists); err != nil {
@@ -169,6 +171,12 @@ SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?)`, t
 		if !exists {
 			t.Errorf("table %s не создана", table)
 		}
+	}
+	var aliasedGameID string
+	if err := db.QueryRowContext(ctx,
+		`SELECT game_id FROM game_product_aliases WHERE product_id = 'preserved'`,
+	).Scan(&aliasedGameID); err != nil || aliasedGameID != "preserved" {
+		t.Fatalf("self-alias for preserved = %q, err=%v", aliasedGameID, err)
 	}
 }
 
@@ -249,8 +257,8 @@ func TestMigrateSerializesConcurrentProcesses(t *testing.T) {
 	if err := db1.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations`).Scan(&count); err != nil {
 		t.Fatalf("count migrations: %v", err)
 	}
-	if count != 2 {
-		t.Fatalf("migration count=%d, ожидали 2", count)
+	if count != 3 {
+		t.Fatalf("migration count=%d, ожидали 3", count)
 	}
 }
 
@@ -293,4 +301,47 @@ func TestParseMigrationFilename(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestOpenReadOnly_DoesNotMigrateV2(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	migrations, err := loadMigrations()
+	require.NoError(t, err)
+
+	path := filepath.Join(t.TempDir(), "v2.db")
+	rawDB, err := sql.Open("sqlite", sqliteDSN(path))
+	require.NoError(t, err)
+	defer rawDB.Close()
+
+	_, err = rawDB.ExecContext(ctx, migrationTableSQL)
+	require.NoError(t, err)
+	for _, m := range migrations[:2] {
+		_, err = rawDB.ExecContext(ctx, m.SQL)
+		require.NoError(t, err)
+		_, err = rawDB.ExecContext(ctx,
+			`INSERT INTO schema_migrations (version, name, checksum) VALUES (?, ?, ?)`,
+			m.Version, m.Name, m.Checksum,
+		)
+		require.NoError(t, err)
+	}
+	_, err = rawDB.ExecContext(ctx,
+		`INSERT INTO games (id, title, store_url, active) VALUES ('sku1', 'Syberia', 'https://store.playstation.com/tr-tr/concept/10001404', 1)`,
+	)
+	require.NoError(t, err)
+	require.NoError(t, rawDB.Close())
+
+	roDB, err := OpenReadOnly(ctx, path)
+	require.NoError(t, err)
+	defer roDB.Close()
+
+	state, err := NewRepository(roDB).InspectCatalogIdentities(ctx)
+	require.NoError(t, err)
+	require.False(t, state.HasIdentity)
+	require.Contains(t, state.Games, "sku1")
+
+	var latest int
+	require.NoError(t, roDB.QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&latest))
+	require.Equal(t, 2, latest)
 }

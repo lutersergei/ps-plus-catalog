@@ -83,6 +83,12 @@ func printSyncReport(output io.Writer, report services.SyncReport, openCriticEna
 	case report.Catalog.Added > 0:
 		fmt.Fprintf(output, "обнаружено новых или вернувшихся игр: %d\n", report.Catalog.Added)
 	}
+	if report.Catalog.AliasesCreated > 0 {
+		fmt.Fprintf(output, "привязано новых SKU-алиасов: %d\n", report.Catalog.AliasesCreated)
+	}
+	if len(report.Catalog.ReviewCandidates) > 0 {
+		fmt.Fprintf(output, "неоднозначных замен SKU для проверки: %d\n", len(report.Catalog.ReviewCandidates))
+	}
 	if report.Catalog.Deactivated > 0 {
 		fmt.Fprintf(output, "деактивировано %d игр, покинувших PS Plus Extra\n", report.Catalog.Deactivated)
 	}

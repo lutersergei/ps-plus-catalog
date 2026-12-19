@@ -11,23 +11,28 @@ var ErrProviderQuotaExhausted = errors.New("provider quota exhausted")
 
 // CatalogGame описывает один продукт в текущем каталоге PlayStation Plus.
 type CatalogGame struct {
-	ID          string
-	Title       string
-	TitleEn     string
-	ReleaseYear int
-	Genres      []string
-	Platforms   []string
-	ImageURL    string
-	StoreURL    string
+	ID                string
+	ConceptID         string
+	ConceptIDConflict bool
+	Title             string
+	TitleEn           string
+	ReleaseYear       int
+	Genres            []string
+	Platforms         []string
+	ImageURL          string
+	StoreURL          string
 }
 
 // CatalogSnapshotResult описывает изменения состава каталога после применения
 // полного снимка внешнего источника.
 type CatalogSnapshotResult struct {
-	Initial     bool
-	Added       int64
-	Removed     int64
-	Deactivated int64
+	Initial          bool
+	Added            int64
+	Removed          int64
+	Deactivated      int64
+	AliasesCreated   int
+	CanonicalGames   int
+	ReviewCandidates []CatalogSnapshotReview
 }
 
 // SourceGenre — жанр из внешнего источника. SourceID необязателен, поскольку

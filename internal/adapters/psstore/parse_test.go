@@ -4,6 +4,8 @@ import (
 	"os"
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 )
 
 func TestParseGamesList_ProductIDUnique(t *testing.T) {
@@ -69,6 +71,56 @@ func TestParseGamesList_Invalid(t *testing.T) {
 			if !strings.Contains(err.Error(), c.wantSubstr) {
 				t.Errorf("ошибка %q не содержит %q", err.Error(), c.wantSubstr)
 			}
+		})
+	}
+}
+
+func TestParseGamesList_ConceptID(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name         string
+		raw          string
+		want         string
+		wantConflict bool
+	}{
+		{
+			name: "числовой conceptId совпадает с URL концепта",
+			raw:  `[{"catalogKey":"S","count":1,"games":[{"conceptId":10001404,"productId":"P1","name":"Syberia","conceptUrl":"https://store.playstation.com/tr-tr/concept/10001404"}]}]`,
+			want: "10001404",
+		},
+		{
+			name: "отсутствующий conceptId извлекается из URL концепта",
+			raw:  `[{"catalogKey":"S","count":1,"games":[{"productId":"P1","name":"Syberia","conceptUrl":"https://store.playstation.com/ru-ua/concept/0010001404/?src=test"}]}]`,
+			want: "10001404",
+		},
+		{
+			name:         "противоречие между conceptId и URL помечается как конфликт",
+			raw:          `[{"catalogKey":"S","count":1,"games":[{"conceptId":10001404,"productId":"P1","name":"Syberia","conceptUrl":"https://store.playstation.com/tr-tr/concept/227431"}]}]`,
+			want:         "",
+			wantConflict: true,
+		},
+		{
+			name: "URL продукта без conceptId не используется как conceptId",
+			raw:  `[{"catalogKey":"S","count":1,"games":[{"productId":"P1","name":"Syberia","conceptUrl":"https://store.playstation.com/tr-tr/product/EP4295-PPSA02776_00-SYBERIA4PS5000EU"}]}]`,
+			want: "",
+		},
+		{
+			name:         "нулевой conceptId отклоняется с флагом конфликта",
+			raw:          `[{"catalogKey":"S","count":1,"games":[{"conceptId":0,"productId":"P1","name":"Syberia","conceptUrl":"https://store.playstation.com/tr-tr/concept/10001404"}]}]`,
+			want:         "",
+			wantConflict: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			games, err := parseGamesList([]byte(tt.raw))
+			require.NoError(t, err)
+			require.Len(t, games, 1)
+			require.Equal(t, tt.want, games[0].ConceptID)
+			require.Equal(t, tt.wantConflict, games[0].ConceptIDConflict)
 		})
 	}
 }

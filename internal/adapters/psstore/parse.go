@@ -68,19 +68,42 @@ func parseGamesList(raw []byte) ([]Game, error) {
 				return nil, fmt.Errorf("parse gameslist: дублирующийся productId %q (%q и %q)", g.ProductID, prev, g.Name)
 			}
 			seen[g.ProductID] = g.Name
+			conceptID, conceptConflict := resolveConceptID(g.ConceptID, g.ConceptURL)
 			games = append(games, Game{
-				ID:          g.ProductID,
-				Title:       g.Name,
-				TitleEn:     g.NameEn,
-				ReleaseYear: yearFromISO(g.ReleaseDate),
-				Genres:      dedupe(g.Genre),
-				Platforms:   g.Device,
-				ImageURL:    g.ImageURL,
-				StoreURL:    g.ConceptURL,
+				ID:                g.ProductID,
+				ConceptID:         conceptID,
+				ConceptIDConflict: conceptConflict,
+				Title:             g.Name,
+				TitleEn:           g.NameEn,
+				ReleaseYear:       yearFromISO(g.ReleaseDate),
+				Genres:            dedupe(g.Genre),
+				Platforms:         g.Device,
+				ImageURL:          g.ImageURL,
+				StoreURL:          g.ConceptURL,
 			})
 		}
 	}
 	return games, nil
+}
+
+// resolveConceptID берёт положительный десятичный conceptId из JSON, а при его
+// отсутствии - из канонического HTTPS-URL концепта. При некорректном значении
+// поля или противоречии между JSON и URL возвращает conflict=true, чтобы
+// планировщик не извлекал повторно отклонённый ID из URL.
+func resolveConceptID(rawID json.Number, rawURL string) (string, bool) {
+	rawText := rawID.String()
+	urlConcept := domain.ExtractConceptID(rawURL)
+	if rawText == "" {
+		return urlConcept, false
+	}
+	jsonConcept := domain.NormalizeConceptID(rawText)
+	if jsonConcept == "" {
+		return "", true
+	}
+	if urlConcept != "" && urlConcept != jsonConcept {
+		return "", true
+	}
+	return jsonConcept, false
 }
 
 // yearFromISO возвращает год из ISO8601-даты или 0, если разобрать не удалось.

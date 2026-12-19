@@ -28,15 +28,54 @@ func (r *Repository) CountActive(ctx context.Context) (int, error) {
 }
 
 // ApplyCatalogSnapshot атомарно обновляет каталог и жанры, записывает периоды
-// присутствия и деактивирует отсутствующие продукты.
+// присутствия и деактивирует отсутствующие продукты без вывода новых алиасов.
 func (r *Repository) ApplyCatalogSnapshot(
 	ctx context.Context,
 	games []domain.CatalogGame,
 	observedAt time.Time,
 ) (domain.CatalogSnapshotResult, error) {
-	var result domain.CatalogSnapshotResult
 	if len(games) == 0 {
-		return result, fmt.Errorf("apply catalog snapshot: empty catalog")
+		return domain.CatalogSnapshotResult{}, fmt.Errorf("apply catalog snapshot: empty catalog")
+	}
+	return r.ApplyPlannedCatalogSnapshot(ctx, observedAt, func(state domain.CatalogSnapshotState) (domain.CatalogSnapshotPlan, error) {
+		plan := domain.CatalogSnapshotPlan{
+			Upserts:    make([]domain.CatalogGame, 0, len(games)),
+			PresentIDs: make([]string, 0, len(games)),
+		}
+		for _, game := range games {
+			copyGame := game
+			switch {
+			case copyGame.ConceptIDConflict:
+				copyGame.ConceptID = ""
+			case copyGame.ConceptID == "":
+				copyGame.ConceptID = domain.ExtractConceptID(copyGame.StoreURL)
+			default:
+				copyGame.ConceptID = domain.NormalizeConceptID(copyGame.ConceptID)
+			}
+			plan.Upserts = append(plan.Upserts, copyGame)
+			plan.PresentIDs = append(plan.PresentIDs, copyGame.ID)
+			if _, exists := state.Aliases[copyGame.ID]; !exists {
+				plan.NewAliases = append(plan.NewAliases, domain.CatalogAliasBinding{
+					ProductID: copyGame.ID,
+					GameID:    copyGame.ID,
+				})
+			}
+		}
+		return plan, nil
+	})
+}
+
+// ApplyPlannedCatalogSnapshot удерживает блокировку синхронизации, загружает
+// текущее состояние игр и алиасов, передаёт его чистому планировщику и
+// атомарно применяет рассчитанный план в той же транзакции.
+func (r *Repository) ApplyPlannedCatalogSnapshot(
+	ctx context.Context,
+	observedAt time.Time,
+	planner func(domain.CatalogSnapshotState) (domain.CatalogSnapshotPlan, error),
+) (domain.CatalogSnapshotResult, error) {
+	var result domain.CatalogSnapshotResult
+	if planner == nil {
+		return result, fmt.Errorf("apply catalog snapshot: nil planner")
 	}
 
 	tx, err := r.db.BeginTx(ctx, nil)
@@ -48,8 +87,19 @@ func (r *Repository) ApplyCatalogSnapshot(
 		return result, err
 	}
 
-	ids := make([]string, 0, len(games))
-	for _, game := range games {
+	state, err := loadCatalogSnapshotState(ctx, tx)
+	if err != nil {
+		return result, fmt.Errorf("load catalog snapshot state: %w", err)
+	}
+	plan, err := planner(state)
+	if err != nil {
+		return result, err
+	}
+	if len(plan.PresentIDs) == 0 {
+		return result, fmt.Errorf("apply catalog snapshot: empty catalog")
+	}
+
+	for _, game := range plan.Upserts {
 		if err := upsertGame(ctx, tx, game); err != nil {
 			return result, fmt.Errorf("upsert game %s: %w", game.ID, err)
 		}
@@ -63,18 +113,28 @@ func (r *Repository) ApplyCatalogSnapshot(
 		if err := setSourceGenres(ctx, tx, game.ID, "psstore", sourceGenres); err != nil {
 			return result, fmt.Errorf("replace psstore genres for %s: %w", game.ID, err)
 		}
-		ids = append(ids, game.ID)
 	}
 
-	membership, err := recordCatalogSnapshot(ctx, tx, ids, observedAt)
+	for _, binding := range plan.NewAliases {
+		if err := insertProductAlias(ctx, tx, binding); err != nil {
+			return result, fmt.Errorf("insert product alias %s -> %s: %w", binding.ProductID, binding.GameID, err)
+		}
+		if binding.ProductID != binding.GameID {
+			result.AliasesCreated++
+		}
+	}
+
+	membership, err := recordCatalogSnapshot(ctx, tx, plan.PresentIDs, observedAt)
 	if err != nil {
 		return result, fmt.Errorf("record catalog membership: %w", err)
 	}
 	result.Initial = membership.Initial
 	result.Added = membership.Added
 	result.Removed = membership.Removed
+	result.CanonicalGames = len(plan.PresentIDs)
+	result.ReviewCandidates = plan.ReviewCandidates
 
-	result.Deactivated, err = deactivateMissing(ctx, tx, ids)
+	result.Deactivated, err = deactivateMissing(ctx, tx, plan.PresentIDs)
 	if err != nil {
 		return result, fmt.Errorf("deactivate missing games: %w", err)
 	}
@@ -84,11 +144,83 @@ func (r *Repository) ApplyCatalogSnapshot(
 	return result, nil
 }
 
+func loadCatalogSnapshotState(ctx context.Context, tx *sql.Tx) (domain.CatalogSnapshotState, error) {
+	state := domain.CatalogSnapshotState{
+		Games:   make(map[string]domain.CatalogExistingGame),
+		Aliases: make(map[string]string),
+	}
+
+	gameRows, err := tx.QueryContext(ctx, `
+SELECT id, title, COALESCE(title_en, ''), COALESCE(concept_id, ''),
+       COALESCE(store_url, ''), COALESCE(platforms, ''), active
+FROM games`)
+	if err != nil {
+		return state, fmt.Errorf("query games: %w", err)
+	}
+	defer gameRows.Close()
+
+	for gameRows.Next() {
+		var game domain.CatalogExistingGame
+		var platformsRaw string
+		var active int
+		if err := gameRows.Scan(
+			&game.ID,
+			&game.Title,
+			&game.TitleEn,
+			&game.ConceptID,
+			&game.StoreURL,
+			&platformsRaw,
+			&active,
+		); err != nil {
+			return state, fmt.Errorf("scan game: %w", err)
+		}
+		game.Platforms = domain.ParsePlatforms(platformsRaw)
+		game.Active = active != 0
+		if game.Active {
+			state.ActiveCount++
+		}
+		state.Games[game.ID] = game
+	}
+	if err := gameRows.Err(); err != nil {
+		return state, fmt.Errorf("query games: %w", err)
+	}
+
+	aliasRows, err := tx.QueryContext(ctx, `SELECT product_id, game_id FROM game_product_aliases`)
+	if err != nil {
+		return state, fmt.Errorf("query game product aliases: %w", err)
+	}
+	defer aliasRows.Close()
+
+	for aliasRows.Next() {
+		var productID, gameID string
+		if err := aliasRows.Scan(&productID, &gameID); err != nil {
+			return state, fmt.Errorf("scan game product alias: %w", err)
+		}
+		state.Aliases[productID] = gameID
+	}
+	if err := aliasRows.Err(); err != nil {
+		return state, fmt.Errorf("query game product aliases: %w", err)
+	}
+	return state, nil
+}
+
+func insertProductAlias(ctx context.Context, db dbHandle, binding domain.CatalogAliasBinding) error {
+	_, err := db.ExecContext(ctx, `
+INSERT INTO game_product_aliases (product_id, game_id, historical_title)
+VALUES (?, ?, NULLIF(?, ''))`,
+		binding.ProductID,
+		binding.GameID,
+		binding.HistoricalTitle,
+	)
+	return err
+}
+
 func upsertGame(ctx context.Context, db dbHandle, game domain.CatalogGame) error {
 	_, err := db.ExecContext(ctx, `
-INSERT INTO games (id, title, title_en, release_year, platforms, image_url, store_url, active)
-VALUES (?, ?, ?, ?, ?, ?, ?, 1)
+INSERT INTO games (id, concept_id, title, title_en, release_year, platforms, image_url, store_url, active)
+VALUES (?, NULLIF(?, ''), ?, ?, ?, ?, ?, ?, 1)
 ON CONFLICT(id) DO UPDATE SET
+  concept_id=COALESCE(NULLIF(excluded.concept_id, ''), games.concept_id),
   title=excluded.title,
   title_en=excluded.title_en,
   release_year=excluded.release_year,
@@ -97,6 +229,7 @@ ON CONFLICT(id) DO UPDATE SET
   store_url=excluded.store_url,
   active=1`,
 		game.ID,
+		game.ConceptID,
 		game.Title,
 		game.TitleEn,
 		game.ReleaseYear,

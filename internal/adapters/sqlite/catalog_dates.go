@@ -222,7 +222,43 @@ ORDER BY g.title`)
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("query catalog date targets: %w", err)
 	}
+	if len(targets) == 0 {
+		return targets, nil
+	}
+
+	aliasesByGame, err := loadCatalogProductAliases(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
+	for i := range targets {
+		targets[i].Aliases = aliasesByGame[targets[i].GameID]
+	}
 	return targets, nil
+}
+
+func loadCatalogProductAliases(ctx context.Context, tx *sql.Tx) (map[string][]domain.CatalogProductAlias, error) {
+	rows, err := tx.QueryContext(ctx, `
+SELECT game_id, product_id, COALESCE(historical_title, '')
+FROM game_product_aliases
+ORDER BY game_id, product_id`)
+	if err != nil {
+		return nil, fmt.Errorf("query catalog product aliases: %w", err)
+	}
+	defer rows.Close()
+
+	aliases := make(map[string][]domain.CatalogProductAlias)
+	for rows.Next() {
+		var gameID string
+		var alias domain.CatalogProductAlias
+		if err := rows.Scan(&gameID, &alias.ProductID, &alias.HistoricalTitle); err != nil {
+			return nil, fmt.Errorf("scan catalog product alias: %w", err)
+		}
+		aliases[gameID] = append(aliases[gameID], alias)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("query catalog product aliases: %w", err)
+	}
+	return aliases, nil
 }
 
 func applyCatalogDateBackfill(

@@ -102,6 +102,20 @@ func Open(ctx context.Context, path string) (*sql.DB, error) {
 	return db, nil
 }
 
+// OpenReadOnly открывает существующую БД только для чтения, не создавая файл и
+// не запуская миграции. Используется оффлайн-отчётом ремонта.
+func OpenReadOnly(ctx context.Context, path string) (*sql.DB, error) {
+	db, err := sql.Open("sqlite", sqliteReadOnlyDSN(path))
+	if err != nil {
+		return nil, fmt.Errorf("open sqlite read-only: %w", err)
+	}
+	if err := db.PingContext(ctx); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("ping sqlite read-only: %w", err)
+	}
+	return db, nil
+}
+
 func sqliteDSN(path string) string {
 	const pragmas = "_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)"
 	sep := "?"
@@ -109,6 +123,19 @@ func sqliteDSN(path string) string {
 		sep = "&"
 	}
 	return path + sep + pragmas
+}
+
+func sqliteReadOnlyDSN(path string) string {
+	const pragmas = "mode=ro&_pragma=busy_timeout(5000)&_pragma=query_only(1)"
+	dsn := path
+	if !strings.HasPrefix(dsn, "file:") {
+		dsn = "file:" + dsn
+	}
+	sep := "?"
+	if strings.Contains(dsn, "?") {
+		sep = "&"
+	}
+	return dsn + sep + pragmas
 }
 
 // Migrate атомарно применяет нумерованные SQL-файлы. BEGIN IMMEDIATE не даёт

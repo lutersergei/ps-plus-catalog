@@ -40,7 +40,7 @@ func Run(args []string, assets Assets, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "env load error:", err)
 	}
 	if len(args) == 0 {
-		fmt.Fprintln(stderr, "usage: ps-extra <sync|sync-dates|serve> [flags]")
+		fmt.Fprintln(stderr, "usage: ps-extra <sync|sync-dates|repair-catalog-identities|serve> [flags]")
 		return 2
 	}
 
@@ -52,6 +52,8 @@ func Run(args []string, assets Assets, stdout, stderr io.Writer) int {
 		err = runSync(args[1:], assets, config, logger, stdout, stderr)
 	case "sync-dates":
 		err = runSyncDates(args[1:], assets, logger, stdout, stderr)
+	case "repair-catalog-identities":
+		err = runRepairCatalogIdentities(args[1:], stdout, stderr)
 	case "serve":
 		err = runServe(args[1:], assets, config, logger, stderr)
 	default:

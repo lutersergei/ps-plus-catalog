@@ -33,8 +33,11 @@ func (n *failureStreak) observe(source string, err error) error {
 
 // SyncRepository описывает операции хранения, необходимые полной синхронизации.
 type SyncRepository interface {
-	CountActive(context.Context) (int, error)
-	ApplyCatalogSnapshot(context.Context, []domain.CatalogGame, time.Time) (domain.CatalogSnapshotResult, error)
+	ApplyPlannedCatalogSnapshot(
+		context.Context,
+		time.Time,
+		func(domain.CatalogSnapshotState) (domain.CatalogSnapshotPlan, error),
+	) (domain.CatalogSnapshotResult, error)
 	GamesNeedingMetacritic(context.Context, time.Time) ([]domain.ScoreTarget, error)
 	GamesNeedingOpenCritic(context.Context, time.Time) ([]domain.ScoreTarget, error)
 	GamesNeedingHLTB(context.Context, time.Time) ([]domain.ScoreTarget, error)
@@ -172,21 +175,25 @@ func (s *SyncService) Run(ctx context.Context, options SyncOptions) (SyncReport,
 		return report, fmt.Errorf("получить каталог PlayStation: %w", err)
 	}
 	report.CatalogGames = len(games)
-	active, err := s.repository.CountActive(ctx)
-	if err != nil {
-		return report, fmt.Errorf("посчитать активные игры: %w", err)
-	}
-	if !options.AllowShrink && active > 0 && len(games) < int(float64(active)*(1-catalogShrinkLimit)) {
-		return report, fmt.Errorf(
-			"снимок каталога подозрительно мал: было активных %d, в ответе %d (падение > %.0f%%); если это ожидаемо — повторите с -allow-shrink",
-			active,
-			len(games),
-			catalogShrinkLimit*100,
-		)
-	}
-	report.Catalog, err = s.repository.ApplyCatalogSnapshot(ctx, games, s.now().UTC())
+	report.Catalog, err = s.repository.ApplyPlannedCatalogSnapshot(
+		ctx,
+		s.now().UTC(),
+		func(state domain.CatalogSnapshotState) (domain.CatalogSnapshotPlan, error) {
+			return planCatalogSnapshot(games, state, options.AllowShrink)
+		},
+	)
 	if err != nil {
 		return report, fmt.Errorf("применить снимок каталога: %w", err)
+	}
+	for _, candidate := range report.Catalog.ReviewCandidates {
+		s.logger.Warn(
+			"неоднозначная замена SKU оставлена без автослияния",
+			"reason", candidate.Reason,
+			"concept_id", candidate.ConceptID,
+			"title", candidate.Title,
+			"incoming_ids", candidate.IncomingIDs,
+			"disappearing_ids", candidate.DisappearingIDs,
+		)
 	}
 
 	if s.dates != nil {
