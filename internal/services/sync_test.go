@@ -16,6 +16,7 @@ import (
 	"github.com/lutersergei/ps-plus-catalog/internal/adapters/scores"
 	"github.com/lutersergei/ps-plus-catalog/internal/adapters/sqlite"
 	"github.com/lutersergei/ps-plus-catalog/internal/domain"
+	"github.com/stretchr/testify/require"
 )
 
 type playStationStub struct {
@@ -256,6 +257,63 @@ func TestSyncOpenCriticStopsOnQuotaWithoutMarkingGameChecked(t *testing.T) {
 	}
 	if checkedAt.Valid {
 		t.Fatalf("квотная ошибка не должна помечать игру проверенной: %v", checkedAt.Time)
+	}
+}
+
+func TestSyncService_SourceOutage(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name         string
+		responses    []int
+		wantAttempts int
+		wantOutage   bool
+	}{
+		{"успешная выдача без совпадений сбрасывает серию", []int{503, 503, 200, 503, 503}, 5, false},
+		{"три ошибки останавливают источник, но не остальные этапы", []int{404, 404, 404, 404, 404}, 3, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			db, err := sqlite.Open(ctx, filepath.Join(t.TempDir(), "sync.db"))
+			require.NoError(t, err)
+			defer db.Close()
+			repo := sqlite.NewRepository(db)
+			var games []domain.CatalogGame
+			for i := range tc.responses {
+				name := "Hades" + strconv.Itoa(i)
+				games = append(games, domain.CatalogGame{ID: name, Title: name, TitleEn: name, StoreURL: "https://store.playstation.com/" + name})
+			}
+			_, err = repo.ApplyCatalogSnapshot(ctx, games, time.Now())
+			require.NoError(t, err)
+			_, err = db.ExecContext(ctx, `UPDATE games SET hltb_main_extra=3600, hltb_checked_at='2020-01-01', mc_checked_at=CURRENT_TIMESTAMP`)
+			require.NoError(t, err)
+			attempts := 0
+			client := &http.Client{Transport: syncRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if r.Method == http.MethodGet {
+					return syncTestResponse(200, `{"token":"test-session"}`), nil
+				}
+				status := tc.responses[attempts]
+				attempts++
+				return syncTestResponse(status, `{"data":[]}`), nil
+			})}
+			service := NewSyncService(SyncDependencies{
+				Repository: repo, PlayStation: playStationStub{games: games},
+				Metacritic: scores.NewMetacriticClient(client), HLTB: scores.NewHLTBClient(client),
+				Sleep: func(context.Context, time.Duration) error { return nil },
+			})
+			report, err := service.Run(ctx, SyncOptions{RefreshDays: 30})
+			if tc.wantOutage {
+				require.ErrorIs(t, err, errSourceOutage)
+				require.ErrorContains(t, err, "HLTB")
+			} else {
+				require.NoError(t, err)
+			}
+			require.Equal(t, tc.wantAttempts, attempts)
+			require.Equal(t, len(games), report.Languages)
+			var kept int
+			require.NoError(t, db.QueryRowContext(ctx, `SELECT count(*) FROM games WHERE hltb_main_extra=3600 AND hltb_checked_at='2020-01-01'`).Scan(&kept))
+			require.Equal(t, len(games), kept)
+		})
 	}
 }
 

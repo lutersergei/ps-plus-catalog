@@ -13,19 +13,16 @@ import (
 )
 
 const (
-	hltbBase    = "https://howlongtobeat.com"
-	hltbUA      = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36"
-	hltbSecCHUA = `"Not/A)Brand";v="99", "Chromium";v="148"`
+	hltbBase   = "https://howlongtobeat.com"
+	hltbSearch = hltbBase + "/api/search/site"
 )
 
 type HLTBResult = domain.HLTBResult
 
-// HLTBClient держит honeypot-токен поиска и переиспользует его между запросами,
-// переполучая при сбое. HLTB защищает /api/bleed handshake'ом, поэтому перед
-// поиском нужен GET /api/bleed/init.
+// HLTBClient переиспользует токен поиска между играми одного запуска.
 type HLTBClient struct {
-	client              *http.Client
-	token, hpKey, hpVal string
+	client *http.Client
+	token  string
 }
 
 // NewHLTBClient создаёт сессию поверх http-клиента.
@@ -63,6 +60,11 @@ func (s *HLTBClient) Lookup(ctx context.Context, title string) (res HLTBResult, 
 
 // searchWithRetry делает поиск, переполучая токен при протухании.
 func (s *HLTBClient) searchWithRetry(ctx context.Context, terms []string) ([]hltbGame, error) {
+	if s.token == "" {
+		if err := s.init(ctx); err != nil {
+			return nil, err
+		}
+	}
 	data, err := s.search(ctx, terms)
 	if err == errHLTBAuth {
 		if err := s.init(ctx); err != nil {
@@ -76,12 +78,12 @@ func (s *HLTBClient) searchWithRetry(ctx context.Context, terms []string) ([]hlt
 var errHLTBAuth = fmt.Errorf("hltb: auth/handshake required")
 
 func (s *HLTBClient) init(ctx context.Context) error {
-	url := fmt.Sprintf("%s/api/bleed/init?t=%d", hltbBase, time.Now().UnixMilli())
+	url := fmt.Sprintf("%s/init?t=%d", hltbSearch, time.Now().UnixMilli())
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return fmt.Errorf("hltb init: %w", err)
 	}
-	s.setBrowserHeaders(req)
+	setHLTBHeaders(req)
 	resp, err := doTrustedRequest(s.client, req, "howlongtobeat.com", "www.howlongtobeat.com")
 	if err != nil {
 		return fmt.Errorf("hltb init: %w", err)
@@ -96,13 +98,14 @@ func (s *HLTBClient) init(ctx context.Context) error {
 	}
 	var v struct {
 		Token string `json:"token"`
-		HPKey string `json:"hpKey"`
-		HPVal string `json:"hpVal"`
 	}
 	if err := json.Unmarshal(body, &v); err != nil {
 		return fmt.Errorf("hltb init decode: %w", err)
 	}
-	s.token, s.hpKey, s.hpVal = v.Token, v.HPKey, v.HPVal
+	if strings.TrimSpace(v.Token) == "" {
+		return fmt.Errorf("hltb init: missing token")
+	}
+	s.token = v.Token
 	return nil
 }
 
@@ -114,12 +117,7 @@ type hltbGame struct {
 	ReviewScore int    `json:"review_score"`
 }
 
-// search выполняет POST /api/bleed с заданными поисковыми словами. Возвращает
-// errHLTBAuth при 401/403/404 (признак протухшего/отсутствующего токена).
 func (s *HLTBClient) search(ctx context.Context, terms []string) ([]hltbGame, error) {
-	if s.token == "" {
-		return nil, errHLTBAuth
-	}
 	payload := map[string]any{
 		"searchType":  "games",
 		"searchTerms": terms,
@@ -138,21 +136,17 @@ func (s *HLTBClient) search(ctx context.Context, terms []string) ([]hltbGame, er
 			"filter": "", "sort": 0, "randomizer": 0,
 		},
 		"useCache": true,
-		s.hpKey:    s.hpVal,
 	}
 	raw, err := json.Marshal(payload)
 	if err != nil {
 		return nil, fmt.Errorf("hltb payload: %w", err)
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, hltbBase+"/api/bleed", bytes.NewReader(raw))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, hltbSearch, bytes.NewReader(raw))
 	if err != nil {
 		return nil, fmt.Errorf("hltb request: %w", err)
 	}
-	s.setBrowserHeaders(req)
-	req.Header.Set("Content-Type", "application/json")
+	setHLTBHeaders(req)
 	req.Header.Set("x-auth-token", s.token)
-	req.Header.Set("x-hp-key", s.hpKey)
-	req.Header.Set("x-hp-val", s.hpVal)
 
 	resp, err := doTrustedRequest(s.client, req, "howlongtobeat.com", "www.howlongtobeat.com")
 	if err != nil {
@@ -161,7 +155,7 @@ func (s *HLTBClient) search(ctx context.Context, terms []string) ([]hltbGame, er
 	defer resp.Body.Close()
 	switch {
 	case resp.StatusCode == http.StatusOK:
-	case resp.StatusCode == 401 || resp.StatusCode == 403 || resp.StatusCode == 404:
+	case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden:
 		s.token = "" // протух
 		return nil, errHLTBAuth
 	default:
@@ -176,6 +170,15 @@ func (s *HLTBClient) search(ctx context.Context, terms []string) ([]hltbGame, er
 	}
 	if err := json.Unmarshal(body, &r); err != nil {
 		return nil, fmt.Errorf("hltb parse: %w", err)
+	}
+	// При смене схемы не выдаём сбой источника за отсутствие игры.
+	if r.Data == nil {
+		return nil, fmt.Errorf("hltb search: missing data")
+	}
+	for _, game := range r.Data {
+		if game.GameID <= 0 || game.GameName == "" {
+			return nil, fmt.Errorf("hltb search: invalid game")
+		}
 	}
 	return r.Data, nil
 }
@@ -221,15 +224,10 @@ func hltbCandidates(title string) [][]string {
 	return cands
 }
 
-func (s *HLTBClient) setBrowserHeaders(req *http.Request) {
-	req.Header.Set("User-Agent", hltbUA)
-	req.Header.Set("Accept", "*/*")
+func setHLTBHeaders(req *http.Request) {
+	req.Header.Set("User-Agent", "PS-Extra/1.0 (+https://games.slyuter.top/games/)")
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Origin", hltbBase)
 	req.Header.Set("Referer", hltbBase+"/")
-	req.Header.Set("sec-ch-ua", hltbSecCHUA)
-	req.Header.Set("sec-ch-ua-mobile", "?0")
-	req.Header.Set("sec-ch-ua-platform", `"macOS"`)
-	req.Header.Set("sec-fetch-site", "same-origin")
-	req.Header.Set("sec-fetch-mode", "cors")
-	req.Header.Set("sec-fetch-dest", "empty")
 }

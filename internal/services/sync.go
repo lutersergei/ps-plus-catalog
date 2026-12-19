@@ -14,6 +14,23 @@ import (
 
 const catalogShrinkLimit = 0.30
 
+var errSourceOutage = errors.New("сбор с источника остановлен")
+
+type failureStreak int
+
+// Считаем ошибки по играм, а не HTTP-попытки. Ответ без совпадений тоже успешен.
+func (n *failureStreak) observe(source string, err error) error {
+	if err == nil {
+		*n = 0
+		return nil
+	}
+	*n++
+	if *n < 3 {
+		return nil
+	}
+	return fmt.Errorf("%w: %s, %d ошибки подряд, последняя: %w", errSourceOutage, source, *n, err)
+}
+
 // SyncRepository описывает операции хранения, необходимые полной синхронизации.
 type SyncRepository interface {
 	CountActive(context.Context) (int, error)
@@ -182,13 +199,23 @@ func (s *SyncService) Run(ctx context.Context, options SyncOptions) (SyncReport,
 		return report, nil
 	}
 	staleBefore := s.now().AddDate(0, 0, -options.RefreshDays)
-	if report.Metacritic, err = s.syncMetacritic(ctx, staleBefore); err != nil {
+	// Завершаем независимые этапы, но не выдаём частичный sync за успешный.
+	var outages []error
+	stop := func(err error) bool {
+		if errors.Is(err, errSourceOutage) {
+			outages = append(outages, err)
+			s.logger.Error("массовые ошибки источника", "error", err)
+			return false
+		}
+		return err != nil
+	}
+	if report.Metacritic, err = s.syncMetacritic(ctx, staleBefore); stop(err) {
 		return report, err
 	}
-	if report.OpenCritic, report.QuotaExhausted, err = s.syncOpenCritic(ctx, staleBefore, options.MaxOpenCritic); err != nil {
+	if report.OpenCritic, report.QuotaExhausted, err = s.syncOpenCritic(ctx, staleBefore, options.MaxOpenCritic); stop(err) {
 		return report, err
 	}
-	if report.HLTB, err = s.syncHLTB(ctx, staleBefore, options.MaxHLTB); err != nil {
+	if report.HLTB, err = s.syncHLTB(ctx, staleBefore, options.MaxHLTB); stop(err) {
 		return report, err
 	}
 	if report.Languages, err = s.syncLanguages(ctx, staleBefore, options.MaxLanguages); err != nil {
@@ -197,7 +224,7 @@ func (s *SyncService) Run(ctx context.Context, options SyncOptions) (SyncReport,
 	if err := s.repository.RecomputeAllAverages(ctx); err != nil {
 		return report, fmt.Errorf("пересчитать средние оценки: %w", err)
 	}
-	return report, nil
+	return report, errors.Join(outages...)
 }
 
 func (s *SyncService) syncMetacritic(ctx context.Context, staleBefore time.Time) (int, error) {
@@ -205,8 +232,12 @@ func (s *SyncService) syncMetacritic(ctx context.Context, staleBefore time.Time)
 	if err != nil {
 		return 0, fmt.Errorf("получить цели Metacritic: %w", err)
 	}
+	var failures failureStreak
 	for i, target := range targets {
 		result, lookupErr := s.metacritic.Lookup(ctx, target.TitleEn)
+		if err := failures.observe("Metacritic", lookupErr); err != nil {
+			return i + 1, err
+		}
 		switch {
 		case lookupErr != nil:
 			s.logger.Warn("Metacritic временно недоступен", "game", target.Title, "error", lookupErr)
@@ -255,10 +286,14 @@ func (s *SyncService) syncOpenCritic(ctx context.Context, staleBefore time.Time,
 		targets = targets[:limit]
 	}
 	processed := 0
+	var failures failureStreak
 	for _, target := range targets {
 		result, lookupErr := s.openCritic.Lookup(ctx, target.TitleEn)
 		if errors.Is(lookupErr, domain.ErrProviderQuotaExhausted) {
 			return processed, true, nil
+		}
+		if err := failures.observe("OpenCritic", lookupErr); err != nil {
+			return processed + 1, false, err
 		}
 		if lookupErr != nil {
 			s.logger.Warn("OpenCritic временно недоступен", "game", target.Title, "error", lookupErr)
@@ -296,8 +331,12 @@ func (s *SyncService) syncHLTB(ctx context.Context, staleBefore time.Time, maxim
 	if maximum > 0 && len(targets) > maximum {
 		targets = targets[:maximum]
 	}
+	var failures failureStreak
 	for i, target := range targets {
 		result, found, conclusive, lookupErr := s.hltb.Lookup(ctx, target.TitleEn)
+		if err := failures.observe("HLTB", lookupErr); err != nil {
+			return i + 1, err
+		}
 		switch {
 		case lookupErr != nil:
 			s.logger.Warn("HLTB временно недоступен", "game", target.Title, "error", lookupErr)
